@@ -1,0 +1,21 @@
+html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor: none; }
+body.cursor { cursor: default; }
+canvas { display: block; width: 100vw; height: 100vh; }
+#help {
+  position: fixed; left: 16px; top: 16px; max-height: calc(100vh - 32px); overflow: auto;
+  display: none; color: #eee; background: rgba(10,10,10,.88); border: 1px solid #444;
+  font: 14px/1.6 "Yu Gothic UI", "Meiryo UI", sans-serif; padding: 14px 18px; border-radius: 8px; cursor: default;
+}
+#help h2 { font-size: 15px; margin: 0 0 6px; }
+#help kbd { background: #333; border: 1px solid #555; border-radius: 3px; padding: 0 5px; font-family: inherit; }
+#help ol { margin: 4px 0 0; padding-left: 2.4em; columns: 2; column-gap: 32px; }
+#help li { cursor: pointer; white-space: nowrap; }
+#help li:hover { color: #fff; text-decoration: underline; }
+#help li.cur { color: #ffd34d; }
+#help .row { display: flex; gap: 28px; }
+#toast {
+  position: fixed; right: 16px; bottom: 16px; max-width: 60vw; color: #fff; background: rgba(20,20,20,.9);
+  font: 14px/1.5 "Yu Gothic UI", sans-serif; padding: 8px 14px; border-radius: 6px; border: 1px solid #555;
+  opacity: 0; transition: opacity .4s; pointer-events: none;
+}
+#toast.on { opacity: 1; }
