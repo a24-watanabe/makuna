@@ -9,7 +9,15 @@
 //   LAYOUT.defaults   … 幕サイズ / Hゴム幅 / 角丸 の初期値（ほかの設定の初期値も変えられる）
 //   LAYOUT.number     … コマ番号の位置 { cx, cy, h, maxW }。なければ番号を出さない
 //   LAYOUT.drawFrame(g, f, { red, navy }) … 1コマ分の文字を base の座標で描く。f はコマの内容
+//   LAYOUT.lights     … その形だけの照明 { 名前: 光り方の関数 }。なくてもよい（下の LIGHTS に加わる）
 //   LAYOUT.sample     … ファイルを読めないときに表示するデータ
+//   LAYOUT.rubbers    … G キーで選べるHゴムの色の名前。なければ全部
+//   LAYOUT.keys       … その形だけの切り替えキー { キー: [設定の項目名, [選べる値…]] }
+//   LAYOUT.windows()  … 窓が2つ以上あるとき（roll_oval）。窓ごとに次の内容を並べて返す。幕は窓ごとに別々に動く
+//       { name, cx, cy, size: [幅, 高さ], base, drawFrame, number,    … 位置と大きさは「画面比」の座標
+//         key: f => 文字列,       … コマの中身のうち、この窓に出る内容。前のコマと同じなら幕を送らない
+//         drawFront(g),           … 幕の手前に固定で描くもの（base の座標。仕切りなど）
+//         lamps: [[位置, 明るさ], …] }  … 電球の左右の位置（照明の関数が使う）
 // 描くときは drawCells / drawTracked / drawMark / color など、このファイルの関数を使える。
 
 const SETTINGS_URL = 'settings.txt';   // 共通の設定
@@ -17,16 +25,26 @@ const SETTINGS_URL = 'settings.txt';   // 共通の設定
 const DATA_URL = new URLSearchParams(location.search).get('data') || 'roll.txt';
 const DEF = {                          // 設定に書かれていないときの値
   設定ファイル: '',
-  間隔: '12', 順番: '順送り', 回転速度: '0.5', 夜間減光: '', 減光率: '0.4', 音: 'あり',
+  間隔: '12', 順番: '順送り', 回転速度: '0.5', 停止ずれ: '0', 夜間減光: '', 減光率: '0.4', 音: 'あり',
   画面比: '3840x1100', 幕色: '#f3f1e6', フォント名: '', フォントファイル: '',
   ピクトフォント名: '', ピクトフォントファイル: '',
   太さ: '700', 英字フォント名: 'Century Gothic', 開始: '1',
-  赤色: '#cc1f2d', 紺色: '#1b2d6e', コマ番号: 'あり',
-  Hゴム: 'グレー', 照明: 'ランダム', 照明ムラ: '1',
+  赤色: '#cc1f2d', 紺色: '#1b2d6e', 裏印刷の濃さ: '0.25', コマ番号: 'あり',
+  Hゴム: 'グレー', 照明: 'ランダム', 照明ムラ: '1', 汚れ: 'なし',
   車体色1: '#0c0c0c', 車体色2: '', 車体色3: '', 分割線1: '', 分割線2: '',
   ...LAYOUT.defaults,                  // 幕サイズ・Hゴム幅・角丸
 };
-const RUBBER = { グレー: '#cbcdce', 灰: '#cbcdce', 灰色: '#cbcdce', 黒: '#26272a', 黒色: '#26272a' };
+// Hゴムの色。G キーではこの順に切り替わる
+const RUBBER = { グレー: '#cbcdce', 中間グレー: '#95989b', 濃いグレー: '#5d6064', 黒: '#26272a' };
+const RUBBER_KEYS = LAYOUT.rubbers || Object.keys(RUBBER);
+const RUBBER_ALIAS = { 灰: 'グレー', 灰色: 'グレー', 黒色: '黒' };
+let rubberManual = '';                 // Gキーで選んだもの
+const rubberName = () => rubberManual || RUBBER_ALIAS[cfg.Hゴム] || cfg.Hゴム;
+// Hゴムとガラスの間のサビ汚れ。[縁からの広がり（幕の高さに対する割合）, 濃さ]
+const DIRT = { なし: null, 弱: [0.04, 0.55], 中: [0.07, 0.75], 強: [0.12, 0.9] };
+// 設定の値を順に切り替えるキー。選んだ値は、設定ファイルを読み直しても優先する
+const CYCLE = { s: ['汚れ', Object.keys(DIRT)], ...LAYOUT.keys };
+const cycleManual = {};
 // 種別の英字の初期値。設定の「特急英字 = …」、コマの「種別英字 = …」の順に優先される
 const SUB_EN = { 特急: 'LTD.EXP.', 寝台特急: 'LTD.EXP.', 急行: 'EXP.', 快速: 'RAPID' };
 
@@ -38,11 +56,14 @@ const toastEl = document.getElementById('toast');
 
 let cfg = { ...DEF };
 let frames = [];          // 定義されたコマ
-let frameCanvases = [];   // 描画済みのコマ画像
 let srcText = '', source = '', fileHandles = [], settingsText = null, lastError = '';
-let L = null;             // レイアウト
-let overlay = null, glow = null, filmPattern = null, bodyCanvas = null;
-let pos = 0, cur = 0, lastPos = 0, vel = 0, anim = null;
+let L = null;             // レイアウト（画面全体の倍率）
+// 窓と、その中の幕。位置と大きさのほか、次のものを持つ
+//   film = 幕に収録するコマの番号、map = コマ番号→幕の上での順番、canvases = 描画済みのコマ画像
+//   pos = 今の位置、cur = 行き先、vel = 速さ、anim = 送っている途中の動き
+let wins = [];
+let filmPattern = null, bodyCanvas = null;
+let cur = 0;
 let autoTimer = null, autoOn = true, bounceDir = 1;
 let dimManual = false, soundOn = true, helpOn = false, dirty = true, started = false;
 
@@ -89,13 +110,37 @@ function computeLayout() {
   cv.height = Math.round(innerHeight * dpr);
   const [baseW, baseH] = parseSize(cfg.画面比, 3840, 1100);
   const s = Math.min(cv.width / baseW, cv.height / baseH);
-  const [rw, rh] = parseSize(cfg.幕サイズ, ...parseSize(DEF.幕サイズ));
-  const iw = Math.max(1, Math.round(rw * s)), ih = Math.max(1, Math.round(rh * s));
-  L = { s, iw, ih, ix: Math.round((cv.width - iw) / 2), iy: Math.round((cv.height - ih) / 2) };
-  L.rubber = cfg.Hゴム === 'なし' ? 0 : Math.max(0, num(cfg.Hゴム幅, num(DEF.Hゴム幅, 0))) * s;
-  L.radius = clamp(num(cfg.角丸, num(DEF.角丸, 0)) * s, 0, Math.min(iw, ih) / 2);
-  L.gap = Math.round(L.ih * 0.16);     // コマ間の余白（フィルムの継ぎ目部分）
-  L.pitch = L.ih + L.gap;
+  L = { s, x0: (cv.width - baseW * s) / 2, y0: (cv.height - baseH * s) / 2 };
+  L.rubber = rubberName() === 'なし' ? 0 : Math.max(0, num(cfg.Hゴム幅, num(DEF.Hゴム幅, 0))) * s;
+  const defs = LAYOUT.windows ? LAYOUT.windows() : [{
+    name: '幕', cx: baseW / 2, cy: baseH / 2, size: parseSize(cfg.幕サイズ, ...parseSize(DEF.幕サイズ)),
+    base: LAYOUT.base, drawFrame: LAYOUT.drawFrame, number: LAYOUT.number,
+  }];
+  // 作り直しても幕の動きは引き継ぐ
+  wins = defs.map(d => {
+    const w = wins.find(o => o.name === d.name) || { pos: 0, cur: 0, lastPos: 0, lastCell: 0, vel: 0, anim: null };
+    w.iw = Math.max(1, Math.round(d.size[0] * s));
+    w.ih = Math.max(1, Math.round(d.size[1] * s));
+    w.ix = Math.round(L.x0 + d.cx * s - w.iw / 2);
+    w.iy = Math.round(L.y0 + d.cy * s - w.ih / 2);
+    w.radius = clamp(num(cfg.角丸, num(DEF.角丸, 0)) * s, 0, Math.min(w.iw, w.ih) / 2);
+    w.gap = Math.round(w.ih * 0.16);   // コマ間の余白（フィルムの継ぎ目部分）
+    w.pitch = w.ih + w.gap;
+    return Object.assign(w, d);
+  });
+}
+
+// 幕に収録するコマを決める。この窓に出る内容が前のコマと同じなら、1つにまとめる
+function buildFilm(w) {
+  w.film = []; w.map = [];
+  let last;
+  frames.forEach((f, i) => {
+    const k = w.key ? w.key(f) : i;
+    if (!i || k !== last) w.film.push(i);
+    last = k;
+    w.map.push(w.film.length - 1);
+  });
+  w.canvases = w.film.map(i => renderFrame(w, frames[i], i));
 }
 
 function fileFamily(file) {
@@ -285,8 +330,8 @@ function drawMark(g, name, x, cy, s, col) {
 }
 
 // 幕の地・向き・コマ番号・質感はここで共通に描き、文字の配置は各フォルダの layout.js に任せる
-function renderFrame(f, idx) {
-  const W = L.iw, H = L.ih, [BW, BH] = LAYOUT.base;
+function renderFrame(w, f, idx) {
+  const W = w.iw, H = w.ih, [BW, BH] = w.base;
   const c = document.createElement('canvas');
   c.width = W; c.height = H;
   const g = c.getContext('2d');
@@ -299,13 +344,27 @@ function renderFrame(f, idx) {
   g.translate((W - BW * k) / 2, (H - BH * k) / 2);
   g.scale(k, k);
 
-  g.save();
-  if (f.裏返し === 'あり') { g.translate(BW, 0); g.scale(-1, 1); }   // 裏から読む向きの印刷
-  LAYOUT.drawFrame(g, f, { red, navy });
-  g.restore();
+  // 裏印刷 = 幕の裏面への印刷。表からは左右反転で、幕を透かして薄く見える。
+  // 帯と白抜き文字が重なっても均一に薄くなるよう、別の画像に描いてから重ねる
+  const back = f.裏印刷 === 'あり';
+  const mirror = f.裏返し !== undefined ? f.裏返し === 'あり' : back;   // 裏から読む向きの印刷
+  const layer = back ? document.createElement('canvas') : c;
+  const p = back ? layer.getContext('2d') : g;
+  if (back) { layer.width = W; layer.height = H; p.setTransform(g.getTransform()); }
+  p.save();
+  if (mirror) { p.translate(BW, 0); p.scale(-1, 1); }
+  w.drawFrame(p, f, { red, navy });
+  p.restore();
+  if (back) {
+    g.save();
+    g.resetTransform();
+    g.globalAlpha = clamp(num(cfg.裏印刷の濃さ, 0.25), 0, 1);
+    g.drawImage(layer, 0, 0);
+    g.restore();
+  }
   // 端の小さなコマ番号
-  if (cfg.コマ番号 !== 'なし' && LAYOUT.number) {
-    drawTracked(g, String(idx + 1), { ...LAYOUT.number, track: 0.05,
+  if (cfg.コマ番号 !== 'なし' && w.number) {
+    drawTracked(g, String(idx + 1), { ...w.number, track: 0.05,
       font: 'Arial, sans-serif', weight: 400, color: 'rgba(60,60,60,.55)' });
   }
   g.restore();
@@ -318,7 +377,7 @@ function renderFrame(f, idx) {
 }
 
 // ---------- 内蔵灯の光り方 ----------
-// 画像は持たず、幕の中の位置 (u, v)（左上 0,0 〜 右下 1,1）から光の色を計算する。
+// 画像は持たず、幕の中の位置 (u, v)（左上 0,0 〜 右下 1,1）から光の色を計算する。3つ目の引数は窓。
 // 戻り値は [R, G, B, にじみ]。色は幕に乗算し、にじみは文字まで白っぽくする割合
 const bell = (x, c, w) => Math.exp(-(((x - c) / w) ** 2));
 const smooth = x => { x = clamp(x, 0, 1); return x * x * (3 - 2 * x); };
@@ -348,6 +407,7 @@ const LIGHTS = {
     const [p, q, t] = b < 0.5 ? [DARK, MID, b * 2] : [MID, LIT, b * 2 - 1];
     return [...p.map((x, k) => x + (q[k] - x) * t), 0.04 + 0.28 * smooth((b - 0.55) / 0.45)];
   },
+  ...LAYOUT.lights,                    // 幕の形ごとの照明
 };
 const lightSeed = Math.random();        // 起動ごとに1回だけ引く（設定の保存などでは変わらない）
 let lightManual = '';                   // Lキーで選んだもの
@@ -370,6 +430,20 @@ function buildAssets() {
   }
   ng.putImageData(img, 0, 0);
   filmPattern = ctx.createPattern(n, 'repeat');
+}
+
+// 窓ごとの、幕の手前に重ねるもの（front = 仕切りとサビ、overlay と glow = 光）
+function buildWindow(w) {
+  w.front = document.createElement('canvas');
+  w.front.width = w.iw; w.front.height = w.ih;
+  const fg = w.front.getContext('2d');
+  if (w.drawFront) {
+    fg.save();
+    fg.scale(w.iw / w.base[0], w.ih / w.base[1]);
+    w.drawFront(fg);
+    fg.restore();
+  }
+  drawDirt(fg, w);
 
   // 内蔵灯の照りムラ
   // overlay = 乗算する光の色、glow = 明るい所で文字まで白っぽくにじむ分
@@ -382,7 +456,7 @@ function buildAssets() {
   const mi = mg.createImageData(lw, lh), gi = gg.createImageData(lw, lh);
   for (let y = 0; y < lh; y++) {
     for (let x = 0; x < lw; x++) {
-      const l = light((x + 0.5) / lw, (y + 0.5) / lh), i = (y * lw + x) * 4;
+      const l = light((x + 0.5) / lw, (y + 0.5) / lh, w), i = (y * lw + x) * 4;
       for (let k = 0; k < 3; k++) {
         mi.data[i + k] = 255 - (255 - l[k]) * strength;
         gi.data[i + k] = 255;
@@ -394,24 +468,68 @@ function buildAssets() {
   mg.putImageData(mi, 0, 0); gg.putImageData(gi, 0, 0);
   const enlarge = src => {
     const o = document.createElement('canvas');
-    o.width = L.iw; o.height = L.ih;
+    o.width = w.iw; o.height = w.ih;
     const g = o.getContext('2d');
     g.imageSmoothingQuality = 'high';
-    g.drawImage(src, 0, 0, L.iw, L.ih);
+    g.drawImage(src, 0, 0, w.iw, w.ih);
     return o;
   };
-  overlay = enlarge(mapC);
-  glow = enlarge(glowC);
+  w.overlay = enlarge(mapC);
+  w.glow = enlarge(glowC);
 
   // Hゴムの縁が幕に落とす影（四隅の丸みに沿わせる。上側を濃く）
-  const eg = glow.getContext('2d');
+  const eg = w.glow.getContext('2d');
   eg.shadowColor = 'rgba(0,0,0,.65)';
   eg.shadowBlur = 24 * L.s;
   eg.shadowOffsetY = 7 * L.s;
-  roundRect(eg, 0, 0, L.iw, L.ih, L.radius);
-  eg.rect(-200, -200, L.iw + 400, L.ih + 400);
+  roundRect(eg, 0, 0, w.iw, w.ih, w.radius);
+  eg.rect(-200, -200, w.iw + 400, w.ih + 400);
   eg.fillStyle = '#000';
   eg.fill('evenodd');
+}
+
+// ---------- Hゴムとガラスの間のサビ汚れ ----------
+// なめらかに変わる乱数（0〜1）。同じ位置ならいつも同じ値なので、汚れの形は起動や切り替えで変わらない
+function noise(x, y, seed) {
+  const at = (i, j) => {
+    let h = Math.imul(i, 374761393) + Math.imul(j, 668265263) + Math.imul(seed, 1274126177);
+    h = Math.imul(h ^ (h >>> 13), 1103515245);
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+  };
+  const i = Math.floor(x), j = Math.floor(y), u = smooth(x - i), v = smooth(y - j);
+  const a = at(i, j), b = at(i, j + 1);
+  return (a + (at(i + 1, j) - a) * u) * (1 - v) + (b + (at(i + 1, j + 1) - b) * u) * v;
+}
+
+// 縁に沿って茶色くにじませる。幅は場所ごとに変え、水がたまる下側と左右の丸みを広めにする
+function drawDirt(g, w) {
+  const level = DIRT[cfg.汚れ];
+  if (!level) return;
+  const [spread, strength] = level, seed = [...w.name].reduce((a, c) => a * 31 + c.codePointAt(0) | 0, 7);
+  const dh = Math.min(300, w.ih), dw = Math.round(w.iw * dh / w.ih);
+  const c = document.createElement('canvas');
+  c.width = dw; c.height = dh;
+  const cg = c.getContext('2d'), img = cg.createImageData(dw, dh);
+  const hw = dw / dh / 2, r = w.radius / w.ih;   // 高さを1とした、半分の幅と角の丸み
+  for (let y = 0; y < dh; y++) {
+    for (let x = 0; x < dw; x++) {
+      const X = (x + 0.5) / dh, Y = (y + 0.5) / dh;
+      const qx = Math.abs(X - hw) - hw + r, qy = Math.abs(Y - 0.5) - 0.5 + r;
+      const d = r - Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) - Math.min(Math.max(qx, qy), 0);   // 縁からの距離
+      const side = clamp(qx / (r || 1), 0, 1), low = smooth((Y - 0.45) / 0.5);
+      const patch = 0.8 * noise(X * 2.4, Y * 2.4, seed) + 0.2 * noise(X * 8, Y * 8, seed + 1);
+      const reach = spread * (0.3 + 1.2 * smooth((patch - 0.25) / 0.55) + 0.45 * side + 0.3 * low);
+      const t = d / reach + 0.16 * (noise(X * 30, Y * 30, seed + 2) - 0.5);
+      const a = 1 - smooth(t / 1.25);
+      const stain = 0.07 * smooth((noise(X * 4, Y * 4, seed + 3) - 0.35) / 0.5);   // 幕全体のうっすらした黄ばみ
+      const i = (y * dw + x) * 4, mix = clamp(t, 0, 1);      // 縁ほど黒っぽく、内側ほど赤茶色
+      img.data[i] = 84 + 78 * mix; img.data[i + 1] = 46 + 54 * mix; img.data[i + 2] = 20 + 30 * mix;
+      img.data[i + 3] = 255 * strength * Math.max(a * (0.7 + 0.3 * patch), stain);
+    }
+  }
+  cg.putImageData(img, 0, 0);
+  g.imageSmoothingQuality = 'high';
+  g.drawImage(c, 0, 0, w.iw, w.ih);
 }
 
 // 車体（最大3色の塗り分け）とHゴムを描いておく
@@ -427,13 +545,14 @@ function buildBody() {
   g.fillStyle = c1; g.fillRect(0, 0, W, H);
   if (cut.length) { g.fillStyle = c2; g.fillRect(0, cut[0], W, H - cut[0]); }
   if (cut.length > 1) { g.fillStyle = c3; g.fillRect(0, cut[1], W, H - cut[1]); }
+  if (L.rubber > 0) wins.forEach(w => drawRubber(g, w, L.rubber));
+}
 
-  const r = L.rubber;
-  if (r <= 0) return;
-  const ring = d => roundRect(g, L.ix - d, L.iy - d, L.iw + 2 * d, L.ih + 2 * d, L.radius + d);
+function drawRubber(g, w, r) {
+  const ring = d => roundRect(g, w.ix - d, w.iy - d, w.iw + 2 * d, w.ih + 2 * d, w.radius + d);
   g.save();
   g.shadowColor = 'rgba(0,0,0,.45)'; g.shadowBlur = r * 0.35;
-  g.fillStyle = color(RUBBER[cfg.Hゴム] || cfg.Hゴム, RUBBER.グレー);
+  g.fillStyle = color(RUBBER[rubberName()] || rubberName(), RUBBER.グレー);
   ring(r); g.fill();
   g.restore();
   // ゴムの断面：丸く盛り上がり、内寄りに細い溝が1本入る（x=0 が幕側、1 が車体側）
@@ -449,7 +568,7 @@ function buildBody() {
     ring(r * x); g.stroke();
   }
   // 上から光が当たっている感じ
-  const sh = g.createLinearGradient(0, L.iy - r, 0, L.iy + L.ih + r);
+  const sh = g.createLinearGradient(0, w.iy - r, 0, w.iy + w.ih + r);
   sh.addColorStop(0, 'rgba(255,255,255,.14)'); sh.addColorStop(0.3, 'rgba(255,255,255,0)');
   sh.addColorStop(0.7, 'rgba(0,0,0,0)'); sh.addColorStop(1, 'rgba(0,0,0,.18)');
   g.fillStyle = sh;
@@ -460,27 +579,27 @@ function rebuild() {
   computeLayout();
   buildAssets();
   buildBody();
-  frameCanvases = frames.map(renderFrame);
+  wins.forEach(w => { buildWindow(w); buildFilm(w); });
   dirty = true;
 }
 
 // ---------- 描画 ----------
-function drawRoll(p, jx) {
-  const top = p * L.pitch;
+function drawRoll(w, p, jx) {
+  const top = p * w.pitch;
   ctx.fillStyle = color(cfg.幕色, DEF.幕色);
-  ctx.fillRect(L.ix, L.iy, L.iw, L.ih);
-  const i0 = Math.floor(top / L.pitch) - 1, i1 = Math.ceil((top + L.ih) / L.pitch);
+  ctx.fillRect(w.ix, w.iy, w.iw, w.ih);
+  const i0 = Math.floor(top / w.pitch) - 1, i1 = Math.ceil((top + w.ih) / w.pitch);
   const seamH = Math.max(1, Math.round(4 * L.s));
   for (let i = i0; i <= i1; i++) {
-    const y = L.iy + i * L.pitch - top;
-    if (i >= 0 && i < frameCanvases.length) ctx.drawImage(frameCanvases[i], L.ix + jx, y);
-    if (i >= -1 && i < frameCanvases.length) {
+    const y = w.iy + i * w.pitch - top;
+    if (i >= 0 && i < w.canvases.length) ctx.drawImage(w.canvases[i], w.ix + jx, y);
+    if (i >= -1 && i < w.canvases.length) {
       // コマとコマの継ぎ目
-      const sy = y + L.ih + L.gap / 2;
+      const sy = y + w.ih + w.gap / 2;
       ctx.fillStyle = 'rgba(90,80,60,0.28)';
-      ctx.fillRect(L.ix, sy - seamH / 2, L.iw, seamH);
+      ctx.fillRect(w.ix, sy - seamH / 2, w.iw, seamH);
       ctx.fillStyle = 'rgba(0,0,0,0.04)';
-      ctx.fillRect(L.ix, y + L.ih, L.iw, L.gap);
+      ctx.fillRect(w.ix, y + w.ih, w.iw, w.gap);
     }
   }
 }
@@ -494,30 +613,9 @@ function isNight() {
 }
 
 function draw() {
-  if (!L || !frameCanvases.length) return;
+  if (!L || !bodyCanvas) return;
   ctx.drawImage(bodyCanvas, 0, 0);
-
-  ctx.save();
-  roundRect(ctx, L.ix, L.iy, L.iw, L.ih, L.radius); ctx.clip();
-
-  const speed = Math.abs(vel);
-  const jx = speed > 0.5 ? Math.sin(performance.now() / 23) * Math.min(1, speed / 8) * 3 * L.s : 0;
-  // 高速時は縦方向にブレを重ねる（モーションブラー）
-  const movePx = speed * L.pitch / 60;
-  // ゆっくり送るときは文字が二重に見えるので重ねない
-  const n = speed < 1.5 ? 1 : clamp(Math.round(movePx / (5 * Math.max(L.s, 0.25))), 1, 12);
-  for (let k = 0; k < n; k++) {
-    ctx.globalAlpha = 1 / (k + 1);
-    drawRoll(pos - (vel / 60) * (k / n), jx);
-  }
-  ctx.globalAlpha = 1;
-
-  ctx.globalCompositeOperation = 'multiply';
-  ctx.drawImage(overlay, L.ix, L.iy);
-  ctx.globalCompositeOperation = 'source-over';
-
-  ctx.drawImage(glow, L.ix, L.iy);
-  ctx.restore();
+  wins.forEach(drawWindow);
 
   // 夜間の減光は車体も含めた画面全体にかける
   const dim = (dimManual || isNight()) ? clamp(num(cfg.減光率, 0.4), 0, 0.95) : 0;
@@ -525,6 +623,31 @@ function draw() {
     ctx.fillStyle = `rgba(0,0,0,${dim})`;
     ctx.fillRect(0, 0, cv.width, cv.height);
   }
+}
+
+function drawWindow(w) {
+  ctx.save();
+  roundRect(ctx, w.ix, w.iy, w.iw, w.ih, w.radius); ctx.clip();
+
+  const speed = Math.abs(w.vel);
+  const jx = speed > 0.5 ? Math.sin(performance.now() / 23) * Math.min(1, speed / 8) * 3 * L.s : 0;
+  // 高速時は縦方向にブレを重ねる（モーションブラー）
+  const movePx = speed * w.pitch / 60;
+  // ゆっくり送るときは文字が二重に見えるので重ねない
+  const n = speed < 1.5 ? 1 : clamp(Math.round(movePx / (5 * Math.max(L.s, 0.25))), 1, 12);
+  for (let k = 0; k < n; k++) {
+    ctx.globalAlpha = 1 / (k + 1);
+    drawRoll(w, w.pos - (w.vel / 60) * (k / n), jx);
+  }
+  ctx.globalAlpha = 1;
+  ctx.drawImage(w.front, w.ix, w.iy);
+
+  ctx.globalCompositeOperation = 'multiply';
+  ctx.drawImage(w.overlay, w.ix, w.iy);
+  ctx.globalCompositeOperation = 'source-over';
+
+  ctx.drawImage(w.glow, w.ix, w.iy);
+  ctx.restore();
 }
 
 // ---------- 幕の動き ----------
@@ -551,18 +674,44 @@ function rollSpeed() { const v = num(cfg.回転速度, 0.5); return v > 0 ? v : 
 
 const OVER = 0.045;                     // 行き過ぎる量（コマ）
 
-// 送っている途中に呼ばれても止まらないよう、今の速さを引き継いで行き先だけ変える
+// 止まる位置のずれ（コマ）。設定の「停止ずれ」は幕の高さに対する%の最大値。小さいずれほど出やすい
+function stopShift(w) {
+  const max = clamp(num(cfg.停止ずれ, 0), 0, 10) / 100;
+  return (Math.random() - Math.random()) * max * w.ih / w.pitch;
+}
+
+const moving = () => wins.some(w => w.anim);
+
 function goTo(j) {
   if (!frames.length) return;
   j = clamp(j, 0, frames.length - 1);
-  if (anim && j === cur) return;        // もうそこへ向かっている
+  if (j === cur) {                      // もうそこにいるか、向かっている
+    if (!moving()) scheduleAuto();
+    return;
+  }
   cur = j;
+  alignRolls();
+  updateHelp();
+}
+
+// 今のコマに合うところまで、それぞれの幕を送る。内容が同じ幕は動かない
+function alignRolls() {
   clearTimeout(autoTimer);
-  if (!anim && Math.abs(j - pos) < 1e-3) { pos = j; scheduleAuto(); return; }
+  const was = moving();
+  wins.forEach(w => rollTo(w, w.map[cur]));
+  if (!moving()) scheduleAuto();
+  else if (!was) playStart();
+}
+
+// 送っている途中に呼ばれても止まらないよう、今の速さを引き継いで行き先だけ変える
+function rollTo(w, j) {
+  if (j === w.cur) return;
+  w.cur = j;
+  const to = j + stopShift(w);          // 実際に止まる位置
 
   const vmax = rollSpeed(), a = vmax / 0.35;
-  const moving = !!anim, t0 = moving ? anim.at : performance.now();
-  const from = pos, v0 = moving ? animVelocity() : 0;
+  const t0 = w.anim ? w.anim.at : performance.now();
+  const from = w.pos, v0 = w.anim ? animVelocity(w.anim) : 0;
   const stop = from + v0 * Math.abs(v0) / (2 * a);   // 今すぐブレーキをかけたときに止まる位置
   const phases = [];
   const brake = () => {
@@ -570,11 +719,11 @@ function goTo(j) {
     if (T > 0) phases.push({ T, f: t => from + v0 * t - 0.5 * s * a * t * t });
   };
   let end;                              // 行き過ぎて止まる位置
-  if (Math.abs(stop - j) <= OVER + 1e-6) {
+  if (Math.abs(stop - to) <= OVER + 1e-6) {
     brake(); end = stop;
   } else {
-    const s = Math.sign(j - stop);
-    end = j + OVER * s;
+    const s = Math.sign(to - stop);
+    end = to + OVER * s;
     const direct = v0 * s >= 0;         // 同じ向きならそのまま、逆向きなら止まってから折り返す
     if (!direct) brake();
     const p0 = direct ? from : stop;
@@ -582,20 +731,19 @@ function goTo(j) {
     phases.push({ T: tr.T, f: t => p0 + s * tr.f(t) });
   }
   phases.push({ T: 0.18, f: () => end });
-  phases.push({ T: 0.4, f: t => end + (j - end) * easeInOut(t / 0.4) });
-  anim = { phases, k: 0, t0, at: t0 };
-  if (!moving) playStart();
-  updateHelp();
+  phases.push({ T: 0.4, f: t => end + (to - end) * easeInOut(t / 0.4) });
+  w.anim = { phases, to, k: 0, t0, at: t0 };
 }
 
 // 今の送りの速さ（コマ/秒、向きつき）
-function animVelocity() {
+function animVelocity(anim) {
   const ph = anim.phases[anim.k], h = 1e-4;
   const t = clamp((anim.at - anim.t0) / 1000, h, Math.max(h, ph.T - h));
   return (ph.f(t + h) - ph.f(t - h)) / (2 * h);
 }
 
-function step(now) {
+function step(w, now) {
+  const anim = w.anim;
   if (!anim) return;
   anim.at = now;                        // pos を計算した時刻
   let ph = anim.phases[anim.k];
@@ -605,11 +753,13 @@ function step(now) {
     t -= ph.T;
     anim.k++;
     if (anim.k >= anim.phases.length) {
-      pos = cur; anim = null; playStop(); scheduleAuto(); return;
+      w.pos = anim.to; w.anim = null; playStop();
+      if (!moving()) scheduleAuto();    // 全部の幕が止まってから、次までの時間を数える
+      return;
     }
     ph = anim.phases[anim.k];
   }
-  pos = ph.f(t);
+  w.pos = ph.f(t);
 }
 
 function nextIndex(dir = 1) {
@@ -665,8 +815,9 @@ function playStart() { initAudio(); if (ac && ac.state === 'suspended') ac.resum
 function playStop() { click(0.7, 600); }
 function updateSound() {
   if (!ac) return;
-  const fast = clamp(Math.abs(vel) / 8, 0, 1);                       // 速いほど高く大きい音
-  const run = soundOn ? clamp(Math.abs(vel) / rollSpeed(), 0, 1) : 0; // 遅い設定でも回転中は鳴らす
+  const vel = Math.max(0, ...wins.map(w => Math.abs(w.vel)));       // いちばん速い幕に合わせる
+  const fast = clamp(vel / 8, 0, 1);                       // 速いほど高く大きい音
+  const run = soundOn ? clamp(vel / rollSpeed(), 0, 1) : 0; // 遅い設定でも回転中は鳴らす
   const sp = run * (0.4 + 0.6 * fast);
   const t = ac.currentTime;
   whirGain.gain.setTargetAtTime(sp * 0.12, t, 0.05);
@@ -675,18 +826,22 @@ function updateSound() {
 }
 
 // ---------- メインループ ----------
-let lastT = performance.now(), lastCell = 0, lastNight = null;
+let lastT = performance.now(), lastNight = null;
 function loop(now) {
   const dt = Math.max(1, now - lastT) / 1000;
   lastT = now;
-  step(now);
-  vel = (pos - lastPos) / dt;
-  if (Math.abs(vel) < 0.01) vel = 0;
-  if (Math.floor(pos + 0.5) !== lastCell) { lastCell = Math.floor(pos + 0.5); if (anim) click(0.25); }
+  for (const w of wins) {
+    step(w, now);
+    w.vel = (w.pos - w.lastPos) / dt;
+    if (Math.abs(w.vel) < 0.01) w.vel = 0;
+    const cell = Math.floor(w.pos + 0.5);
+    if (cell !== w.lastCell) { w.lastCell = cell; if (w.anim) click(0.25); }
+    if (w.pos !== w.lastPos || w.vel !== 0) dirty = true;
+    w.lastPos = w.pos;
+  }
   const night = isNight();
   if (night !== lastNight) { lastNight = night; dirty = true; }
-  if (pos !== lastPos || vel !== 0 || dirty) { draw(); dirty = false; }
-  lastPos = pos;
+  if (dirty) { draw(); dirty = false; }
   updateSound();
   requestAnimationFrame(loop);
 }
@@ -739,7 +894,7 @@ async function readSource() {
 
 async function apply(text, src) {
   const { c, fr } = parse(text);
-  cfg = c;
+  cfg = { ...c, ...cycleManual };
   frames = fr.length ? fr : [{}];
   const switched = src !== source;       // 別のデータに切り替わったら「開始」のコマから
   srcText = text; source = src;
@@ -747,15 +902,23 @@ async function apply(text, src) {
   rebuild();
   if (!started || switched) {
     started = true;
-    anim = null;
     cur = clamp(Math.round(num(cfg.開始, 1)) - 1, 0, frames.length - 1);
-    pos = lastPos = cur; lastCell = cur;
+    placeRolls();
     scheduleAuto();
   } else {
-    if (cur >= frames.length) goTo(frames.length - 1);
-    else if (!anim) scheduleAuto();
+    cur = Math.min(cur, frames.length - 1);
+    alignRolls();                        // コマが増減して幕の上の位置が変わったら、そこまで送る
   }
   updateHelp();
+}
+
+// 送らずに、今のコマの位置へ直接置く
+function placeRolls() {
+  for (const w of wins) {
+    w.anim = null;
+    w.cur = w.lastCell = w.map[cur];
+    w.pos = w.lastPos = w.cur + stopShift(w);
+  }
 }
 
 async function reload(force) {
@@ -803,7 +966,8 @@ function toast(msg, ms = 3000) {
 function frameLabel(f) {
   if (f.帯 !== undefined) return f.帯.replace(/\n/g, ' ');
   if (f.全面 !== undefined) return f.全面.replace(/\n/g, ' ');
-  const s = [f.種別, f.愛称, f.行先].filter(Boolean).join(' ').replace(/\n/g, '');
+  const dest = f.行先 || [f.左行先, f.右行先].filter(Boolean).join('・');
+  const s = [f.種別, f.愛称, dest].filter(Boolean).join(' ').replace(/\n/g, '');
   return s || '（白幕）';
 }
 
@@ -817,8 +981,9 @@ function updateHelp() {
       <kbd>←</kbd> … 前のコマ　<kbd>1</kbd>〜<kbd>9</kbd> <kbd>0</kbd> … そのコマへ<br>
       <kbd>Home</kbd> / <kbd>End</kbd> … 最初 / 最後のコマ
     </div><div>
-      <kbd>A</kbd> 自動送り: ${autoOn ? 'ON' : 'OFF'}（${esc(cfg.間隔)}秒・${esc(cfg.順番)}）　<kbd>L</kbd> 照明: ${lightName()}<br>
-      <kbd>M</kbd> 音: ${soundOn ? 'ON' : 'OFF'}　<kbd>D</kbd> 減光: ${dimManual ? 'ON' : (isNight() ? '夜間' : 'OFF')}<br>
+      <kbd>A</kbd> 自動送り: ${autoOn ? 'ON' : 'OFF'}（${esc(cfg.間隔)}秒・${esc(cfg.順番)}）　<kbd>L</kbd> 照明: ${lightName()}　<kbd>G</kbd> Hゴム: ${esc(rubberName())}<br>
+      <kbd>M</kbd> 音: ${soundOn ? 'ON' : 'OFF'}　<kbd>D</kbd> 減光: ${dimManual ? 'ON' : (isNight() ? '夜間' : 'OFF')}${
+        Object.entries(CYCLE).map(([key, [item]]) => `　<kbd>${key.toUpperCase()}</kbd> ${item}: ${esc(cfg[item])}`).join('')}<br>
       <kbd>R</kbd> 再読み込み　<kbd>O</kbd> ファイルを選ぶ　<kbd>F</kbd> 全画面　<kbd>H</kbd> 閉じる
     </div></div>
     <div style="margin-top:8px;color:#aaa">読み込み元: ${esc(source)} ／ ${frames.length}コマ ／ フォント: ${esc(fileFamily(cfg.フォントファイル) ? cfg.フォントファイル : (cfg.フォント名 || '（代替フォント）'))} ／ ピクト: ${esc(pictFont() ? (cfg.ピクトフォントファイル || cfg.ピクトフォント名) : 'なし')}</div>
@@ -854,6 +1019,15 @@ addEventListener('keydown', e => {
     const names = Object.keys(LIGHTS);
     lightManual = names[(names.indexOf(lightName()) + 1) % names.length];
     rebuild(); dirty = true; toast('照明: ' + lightManual); updateHelp();
+  }
+  else if (k === 'g' || k === 'G') {
+    rubberManual = RUBBER_KEYS[(RUBBER_KEYS.indexOf(rubberName()) + 1) % RUBBER_KEYS.length];
+    rebuild(); toast('Hゴム: ' + rubberManual); updateHelp();
+  }
+  else if (CYCLE[k.toLowerCase()]) {
+    const [item, values] = CYCLE[k.toLowerCase()];
+    cfg[item] = cycleManual[item] = values[(values.indexOf(cfg[item]) + 1) % values.length];
+    rebuild(); toast(`${item}: ${cfg[item]}`); updateHelp();
   }
   else if (k === 'a' || k === 'A') { autoOn = !autoOn; scheduleAuto(); toast('自動送り ' + (autoOn ? 'ON' : 'OFF')); updateHelp(); }
   else if (k === 'm' || k === 'M') { soundOn = !soundOn; toast('音 ' + (soundOn ? 'ON' : 'OFF')); updateHelp(); }
